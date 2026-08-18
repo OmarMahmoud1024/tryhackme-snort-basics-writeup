@@ -1,0 +1,333 @@
+# Snort Challenge — The Basics
+
+A walkthrough of [TryHackMe's "Snort Challenge - The Basics" room](https://tryhackme.com/room/snortchallenges1):
+writing IDS rules from scratch against real capture files to detect HTTP, FTP, PNG/GIF,
+and BitTorrent traffic, then debugging a set of deliberately broken rules. This covers
+Tasks 1-6 of the room (in progress — Tasks 7-8, the external-rule tasks for MS17-010 and
+Log4j, aren't done yet).
+
+Every rule below was written into `local.rules` and fired against the room's pcap files
+with `snort -c local.rules -r <file>.pcap -A console`, then the resulting `snort.log`
+was pulled apart with `strings` and `grep` to answer the room's questions.
+
+## Room structure
+
+| Task | Goal |
+|---|---|
+| 1. Introduction | Room overview, no exercise |
+| 2. Writing IDS Rules (HTTP) | Detect TCP traffic on port 80, read the alert log |
+| 3. Writing IDS Rules (FTP) | Detect FTP traffic and specific login outcomes |
+| 4. Writing IDS Rules (PNG) | Fingerprint PNG/GIF file transfers by magic bytes |
+| 5. Writing IDS Rules (Torrent Metafile) | Detect `.torrent` metafile downloads |
+| 6. Troubleshooting Rule Syntax Errors | Find and fix broken Snort rule syntax |
+
+## Walkthrough
+
+### 2. Writing IDS Rules (HTTP)
+
+The exercise files are laid out one folder per task:
+
+![Exercise-Files folder overview](screenshots/00-exercise-files-overview.png)
+
+`TASK-2 (HTTP)` ships an empty `local.rules` and a capture file (`mx-3.pcap`):
+
+![cd into TASK-2, list files, open local.rules](screenshots/01-task2-setup.png)
+
+The task asks for a rule that catches all TCP traffic to or from port 80. Since HTTP
+requests and responses can come from either side of the connection, the rule uses the
+bidirectional `<>` operator rather than a one-way `->`:
+
+```
+alert tcp any 80 <> any any (msg:"HTTP Traffic"; sid:1000001; rev:1;)
+```
+
+![HTTP Traffic rule in local.rules](screenshots/02-task2-http-rule.png)
+
+Running it against the pcap:
+
+```
+sudo snort -c local.rules -r mx-3.pcap -A console
+```
+
+![snort initializing, rule loaded](screenshots/03-task2-snort-run-init.png)
+
+The port-count summary in Snort's output confirms the answer directly — **164** TCP
+packets matched (out of 272 ICMP and 8 UDP in the same capture):
+
+![TCP: 164 detected packets](screenshots/04-task2-tcp-164-detected.png)
+
+To answer the follow-up questions (destination address, ACK/SEQ numbers, TTL, source
+IP/port for specific packet numbers), the logged capture is read back with `-n` to jump
+to a given packet:
+
+```
+cd /var/log/snort
+sudo snort -r snort.log.<timestamp> -n 63
+```
+
+![Reading a specific packet from the log](screenshots/05-task2-read-log-packet63.png)
+
+Which prints the full packet header — source/destination, TTL, sequence and ACK
+numbers, everything needed to answer the rest of Task 2's questions:
+
+![Packet detail: TCP TTL, Seq, Ack, source/destination](screenshots/06-task2-packet-detail-ack.png)
+
+### 3. Writing IDS Rules (FTP)
+
+`TASK-3 (FTP)` again starts with an empty `local.rules` and its own capture
+(`ftp-png-gif.pcap`):
+
+![TASK-3 folder listing, empty local.rules](screenshots/07-task3-setup.png)
+
+First rule: catch all FTP control-channel traffic on port 21:
+
+```
+alert tcp any any <> any 21 (msg:"FTP Traffic"; sid:1000001; rev:1;)
+```
+
+![FTP Traffic rule](screenshots/08-task3-ftp-rule.png)
+
+After running Snort against the capture, `strings` pulls the readable FTP protocol text
+out of the binary log:
+
+```
+sudo strings snort.log.<timestamp> > ftp.log
+```
+
+![strings extracting readable text from the log](screenshots/09-task3-strings-extract.png)
+
+The extracted log shows the FTP server repeatedly banering as `220 Microsoft FTP
+Service` — confirming the target and protocol before digging into individual login
+attempts:
+
+![FTP banner in the extracted log](screenshots/10-task3-ftp-banner-log.png)
+
+A second, more targeted rule flags failed logins by matching FTP response code `530`:
+
+```
+alert tcp any 21 -> any any (msg:"FTP Failed Login"; content:"530"; sid:1000002; rev:1;)
+```
+
+![FTP Failed Login rule added](screenshots/11-task3-failed-login-rule.png)
+
+The room resets to a fresh instance partway through this task (new IP,
+`ip-10-114-153-210`), so the base scan rule gets rewritten as a simpler `FTP Scan`
+before continuing:
+
+![Rewritten FTP Scan rule on the fresh instance](screenshots/12-task3-ftp-scan-rule-rerun.png)
+
+Grepping the re-extracted log for failed logins shows several usernames being tried
+and rejected:
+
+```
+grep -i "530 User" ftp.log
+```
+
+![grep showing failed FTP logins](screenshots/13-task3-grep-530-failed.png)
+
+Counting them gives the total failed-login attempts — **41**:
+
+```
+grep -i "530 User" ftp.log | wc -l
+```
+
+![41 failed login attempts](screenshots/14-task3-failed-login-count-41.png)
+
+Checking for a successful login (`230` response code) turns up exactly one account
+that got in — `Administrator`:
+
+```
+grep -i "230 User" ftp.log
+```
+
+![Administrator logged in successfully](screenshots/15-task3-successful-login.png)
+
+And counting `331` responses (password requested) gives **42** — one more than the
+failed-login count, which lines up with the successful Administrator login being the
+42nd password prompt:
+
+```
+grep -i "331 Password" ftp.log | wc -l
+```
+
+![42 password-required prompts](screenshots/16-task3-password-prompt-count-42.png)
+
+Final rule for this task: detect the successful `Administrator` login pattern
+specifically, by matching the `USER Administrator` command *without* an immediately
+following `PASS` in the same packet (a negated content match):
+
+```
+content:"USER Administrator"; content:!"PASS"; sid:1000001; rev:1;
+```
+
+![Rule detecting the Administrator login attempt](screenshots/17-task3-admin-login-rule.png)
+
+Final run against the capture: **7** alerts logged, matching the Administrator login
+sequence:
+
+![Action stats: 7 alerts, 7 logged](screenshots/18-task3-final-alert-stats.png)
+
+### 4. Writing IDS Rules (PNG)
+
+`TASK-4 (PNG)` reuses the same FTP/PNG/GIF capture. First pass: a generic rule that
+fingerprints PNG files by their fixed 8-byte magic number, alongside a general ICMP
+rule:
+
+```
+alert icmp any any <> any any (msg:"ICMP Packet Found"; sid:100001; rev:1;)
+alert tcp any any <> any any (msg:"PNG Scan"; content:"|89 50 4E 47 0D 0A 1A 0A|"; sid:100002; rev:1;)
+```
+
+![ICMP + PNG Scan rules](screenshots/19-task4-png-rule.png)
+
+After running Snort and extracting the log with `strings`, grepping for `software`
+confirms an actual PNG was captured — the metadata chunk shows `Adobe ImageReady`,
+plus the `IDAT` chunk marker that starts a PNG's compressed image data:
+
+```
+sudo strings snort.log.<timestamp> > png.log
+sudo grep -i -A 3 "software" png.log
+```
+
+![grep confirming PNG metadata in the log](screenshots/20-task4-png-metadata-grep.png)
+
+The task also asks about GIF traffic, which needs its own signature rules. GIF files
+start with one of two possible magic numbers depending on the format version:
+
+| Signature (hex) | ASCII | Version |
+|---|---|---|
+| `47 49 46 38 37 61` | `GIF87a` | Original 1987 spec |
+| `47 49 46 38 39 61` | `GIF89a` | 1989 spec (adds transparency, animation) |
+
+![GIF magic-byte reference](screenshots/21-task4-gif-signatures-reference.png)
+
+Rules added for both signatures:
+
+```
+alert tcp any any <> any any (msg:"Gif87a Scan"; content:"|47 49 46 38 37 61|"; sid:100002; rev:1;)
+alert tcp any any <> any any (msg:"Gif89a Scan"; content:"|47 49 46 38 39 61|"; sid:100003; rev:1;)
+```
+
+![Gif87a and Gif89a Scan rules](screenshots/22-task4-gif-rules.png)
+
+Re-running and grepping the fresh log for `GIF` shows the traffic only contains
+`GIF89a` — no `GIF87a` matches, meaning the captured file was saved in the newer format:
+
+```
+sudo strings snort.log.<timestamp> > png.log
+sudo grep -i "GIF" png.log
+```
+
+![GIF89a signature found in the traffic](screenshots/23-task4-gif89a-detected.png)
+
+### 5. Writing IDS Rules (Torrent Metafile)
+
+`TASK-5 (TorrentMetafile)` asks for a rule detecting `.torrent` file downloads — plain
+substring matching is enough since `.torrent` shows up directly in the HTTP request
+path:
+
+```
+alert tcp any any <> any any (msg:"Torrent Metafile Scan"; content:".torrent"; sid:1000001; rev:1;)
+```
+
+![Torrent Metafile Scan rule](screenshots/24-task5-torrent-rule.png)
+
+Running it against the task's capture logs **2** alerts:
+
+![Action stats: 2 alerts, 2 logged](screenshots/25-task5-alert-stats.png)
+
+Extracting and grepping the log for the HTTP `Accept` header confirms the MIME type
+associated with BitTorrent metafiles, `application/x-bittorrent`, appearing twice:
+
+```
+sudo strings snort.log.<timestamp> > t.log
+grep -i "application" t.log
+```
+
+![grep for application/x-bittorrent](screenshots/26-task5-grep-application.png)
+
+And grepping for the `Host` header identifies the tracker the metafile was fetched
+from:
+
+```
+grep -i "host" t.log
+```
+
+![Host header showing the torrent tracker](screenshots/27-task5-grep-host-tracker.png)
+
+### 6. Troubleshooting Rule Syntax Errors
+
+This task hands over a set of rules that fail to load and asks for the syntax bugs to
+be found and fixed. A few of the errors encountered along the way:
+
+**Missing space before the options block.** Snort requires whitespace between the rule
+header and the opening parenthesis of the options — `any(msg:` fails to parse:
+
+```
+alert tcp any 3372 -> any any(msg: "Troubleshooting 1"; sid:1000001; rev:1;)
+```
+
+![Missing space before the rule options](screenshots/28-task6-syntax-error-1.png)
+
+**Missing port field.** Every rule header needs both an IP and a port field on each
+side, even for a protocol like ICMP that doesn't use ports — `any -> any any` is
+missing the port placeholder on the source side:
+
+```
+alert icmp any -> any any (msg: "Troubleshooting 2"; sid:1000001; rev:1;)
+```
+
+![Missing port placeholder in an ICMP rule](screenshots/29-task6-syntax-error-2.png)
+
+**Wrong punctuation between options.** Two more subtle bugs show up once several rules
+are chained together: a semicolon used where a colon was needed after `sid`
+(`sid;1000002` instead of `sid:1000002`), and a colon used where a semicolon was needed
+after a message string (`"HTTPX Packet Found":` instead of `"HTTPX Packet Found";`).
+Both are easy to miss since Snort's parser error doesn't always point at the exact
+character:
+
+```
+alert icmp any any <> any any (msg: "ICMP Packet Found"; sid:1000001; rev:1;)
+alert icmp any any <- any any (msg: "Inbound ICMP Packet Found"; sid;1000002; rev:1;)
+alert tcp any any -> any 80,443 (msg: "HTTPX Packet Found": sid:1000003; rev:1;)
+```
+
+![Three rules with sid/colon punctuation bugs](screenshots/30-task6-fixed-rules-with-bugs-visible.png)
+
+Once corrected, later rules in the same task detect an HTTP GET request by its raw
+bytes (`GET` in hex, case-insensitive):
+
+```
+alert tcp any any -> any 80 (msg: "GET Request Found"; content:"|67 65 74|"; nocase; sid:1000001; rev:1;)
+```
+
+![GET Request Found rule](screenshots/31-task6-get-request-rule.png)
+
+and an HTML response by matching the literal `.html` string in hex:
+
+```
+alert tcp any any <> any 80 (content:"|2E 68 74 6D 6C|"; sid:1000001; rev:1;)
+```
+
+![Rule matching .html content in hex](screenshots/32-task6-html-content-rule.png)
+
+## Key takeaways
+
+- **Bidirectional (`<>`) vs one-way (`->`) operators matter.** Traffic like HTTP or FTP
+  responses can legitimately come from either side of a connection depending on what's
+  being detected — getting the operator wrong means missing half the relevant traffic.
+- **File-type detection by magic bytes is simple and reliable.** PNG, GIF87a, GIF89a,
+  and even `.torrent` metafiles all have fixed byte signatures or strings that make for
+  straightforward `content` matches, no deep protocol parsing required.
+- **`strings` + `grep` is most of the post-capture workflow.** Snort's own alert console
+  output answers "did it match," but pulling apart *why* — response codes, headers,
+  specific field values — happens by extracting the raw log and grepping it.
+- **Snort's rule syntax is unforgiving about small punctuation details** — a missing
+  space, a missing port placeholder, or a colon/semicolon swap will silently break a
+  rule. Task 6 is a good reminder to read rule syntax errors character by character
+  rather than assuming the logic is what's wrong.
+
+## Status
+
+Tasks 1-6 complete (67% room progress). Tasks 7 (MS17-010 external rules) and 8 (Log4j
+external rules) are still in progress and will be added once done.
