@@ -2,9 +2,10 @@
 
 A walkthrough of [TryHackMe's "Snort Challenge - The Basics" room](https://tryhackme.com/room/snortchallenges1):
 writing IDS rules from scratch against real capture files to detect HTTP, FTP, PNG/GIF,
-and BitTorrent traffic, then debugging a set of deliberately broken rules. This covers
-Tasks 1-6 of the room (in progress — Tasks 7-8, the external-rule tasks for MS17-010 and
-Log4j, aren't done yet).
+and BitTorrent traffic, debugging a set of deliberately broken rules, and using an
+externally-sourced rule to investigate an MS17-010 (EternalBlue) exploitation attempt.
+This covers Tasks 1-7 of the room (in progress — Task 8, the Log4j external-rule task,
+isn't done yet).
 
 Every rule below was written into `local.rules` and fired against the room's pcap files
 with `snort -c local.rules -r <file>.pcap -A console`, then the resulting `snort.log`
@@ -20,6 +21,7 @@ was pulled apart with `strings` and `grep` to answer the room's questions.
 | 4. Writing IDS Rules (PNG) | Fingerprint PNG/GIF file transfers by magic bytes |
 | 5. Writing IDS Rules (Torrent Metafile) | Detect `.torrent` metafile downloads |
 | 6. Troubleshooting Rule Syntax Errors | Find and fix broken Snort rule syntax |
+| 7. Using External Rules (MS17-010) | Use a provided rule to investigate an EternalBlue exploitation attempt, then write a follow-up rule |
 
 ## Walkthrough
 
@@ -311,6 +313,55 @@ alert tcp any any <> any 80 (content:"|2E 68 74 6D 6C|"; sid:1000001; rev:1;)
 
 ![Rule matching .html content in hex](screenshots/32-task6-html-content-rule.png)
 
+### 7. Using External Rules (MS17-010)
+
+`TASK-7 (MS17-10)` ships a capture of an actual MS17-010 (EternalBlue) exploitation
+attempt, plus a pre-written `local.rules` file to detect it — the point of this task is
+using someone else's rule, not writing one from scratch first. Running Snort with the
+provided rule against the pcap logs a huge number of matches: **25154** alerts
+(53.916% of all packets in the capture), since the rule is written broadly enough to
+catch the entire SMB exploitation exchange, not just one packet:
+
+![Provided rule detects 25154 packets](screenshots/33-task7-original-rule-25154-alerts.png)
+
+The second half of the task asks for a new, more targeted rule: using the empty
+`local-1.rules` file, detect payloads containing the `\IPC$` string — the hidden
+administrative share that EternalBlue's SMB exploitation chain connects to as part of
+triggering the vulnerability:
+
+```
+alert tcp any any <> any any (msg: "Detecting Payloads with \IPC$"; content: "\\IPC$"; sid:1000001; rev:1;)
+```
+
+![IPC$ detection rule](screenshots/34-task7-ipc-rule.png)
+
+This much narrower rule brings the count down to **12** alerts — a small fraction of
+the previous rule's matches, since it only fires on the specific packets that actually
+reference the `IPC$` share rather than the whole exploitation exchange:
+
+![12 alerts for the IPC$ rule](screenshots/35-task7-ipc-rule-12-alerts.png)
+
+Extracting and grepping the resulting log for `IPC` shows the exact path being
+requested on every matching packet — the target's IP address followed by the
+administrative share name:
+
+```
+sudo strings snort.log.<timestamp> > rules.log
+grep -i "IPC" rules.log
+```
+
+```
+\\192.168.116.138\IPC$
+```
+
+![grep confirming the requested IPC$ path](screenshots/36-task7-grep-ipc-requested-path.png)
+
+Last question: the CVSS v2 score of the MS17-010 vulnerability itself (not something
+derived from the capture) — **9.3 (High)**, per NVD/CVE-2017-0144's published base
+score:
+
+![MS17-010 CVSS v2 base score of 9.3](screenshots/37-task7-cvss-v2-score.png)
+
 ## Key takeaways
 
 - **Bidirectional (`<>`) vs one-way (`->`) operators matter.** Traffic like HTTP or FTP
@@ -326,8 +377,14 @@ alert tcp any any <> any 80 (content:"|2E 68 74 6D 6C|"; sid:1000001; rev:1;)
   space, a missing port placeholder, or a colon/semicolon swap will silently break a
   rule. Task 6 is a good reminder to read rule syntax errors character by character
   rather than assuming the logic is what's wrong.
+- **A broad rule and a narrow rule answer different questions.** The provided MS17-010
+  rule in Task 7 confirmed *that* an exploitation attempt happened (25154 matching
+  packets across the whole exchange); the follow-up `\IPC$` rule narrowed that down to
+  the 12 packets that actually mattered for identifying *what* was being accessed.
+  Detection and triage are different jobs, and it often takes a broad rule followed by
+  a narrow one to do both.
 
 ## Status
 
-Tasks 1-6 complete (67% room progress). Tasks 7 (MS17-010 external rules) and 8 (Log4j
-external rules) are still in progress and will be added once done.
+Tasks 1-7 complete (80% room progress). Task 8 (Log4j external rules) is still in
+progress and will be added once done.
